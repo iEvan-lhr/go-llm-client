@@ -260,5 +260,8 @@ func (c *Client) responseCallbackOptions(opts ...spec.Option) []spec.Option {
 	if c.config.EventCallback != nil {
 		result = append(result, spec.WithEventCallback(c.config.EventCallback))
 	}
+	if c.config.TurnCallback != nil {
+		result = append(result, spec.WithTurnCallback(c.config.TurnCallback))
+	}
 	return append(result, opts...)
 }

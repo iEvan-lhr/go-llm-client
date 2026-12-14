@@ -83,7 +83,16 @@ type ContentPart struct {
 	InputAudio *ResponseInputAudio `json:"input_audio,omitempty"`
 }
 
-func (m *Message) MarshalJSON() ([]byte, error) {
+// ReplayToolCalls returns the wire calls without stream-only indices.
+func (m Message) ReplayToolCalls() []ToolCall {
+	calls := append([]ToolCall(nil), m.ToolCalls...)
+	for i := range calls {
+		calls[i].Index = nil
+	}
+	return calls
+}
+
+func (m Message) MarshalJSON() ([]byte, error) {
 	type alias struct {
 		Role             Role              `json:"role"`
 		Content          any               `json:"content"`
@@ -109,7 +118,7 @@ func (m *Message) MarshalJSON() ([]byte, error) {
 		Content:          content,
 		Name:             m.Name,
 		ToolCallID:       m.ToolCallID,
-		ToolCalls:        m.ToolCalls,
+		ToolCalls:        m.ReplayToolCalls(),
 		Refusal:          m.Refusal,
 		Annotations:      m.Annotations,
 		ReasoningContent: m.ReasoningContent,
@@ -126,12 +135,14 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 		Refusal          string            `json:"refusal"`
 		Annotations      []json.RawMessage `json:"annotations"`
 		ReasoningContent string            `json:"reasoning_content"`
+		Reasoning        string            `json:"reasoning"`
 	}
 
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 
+	*m = Message{}
 	m.Role = raw.Role
 	m.Name = raw.Name
 	m.ToolCallID = raw.ToolCallID
@@ -139,6 +150,9 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	m.Refusal = raw.Refusal
 	m.Annotations = raw.Annotations
 	m.ReasoningContent = raw.ReasoningContent
+	if m.ReasoningContent == "" {
+		m.ReasoningContent = raw.Reasoning
+	}
 
 	if len(raw.Content) == 0 || string(raw.Content) == "null" {
 		return nil

@@ -6,13 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/iEvan-lhr/go-llm-client/internal/requester"
+	"github.com/iEvan-lhr/go-llm-client/internal/turn"
+	"github.com/iEvan-lhr/go-llm-client/providers/openai"
 	"github.com/iEvan-lhr/go-llm-client/spec"
 )
 
@@ -57,50 +59,6 @@ func NewClient(opts ...spec.ClientOption) (spec.Client, error) {
 // Model 实现了 llm.Client 接口的方法
 func (c *clientImpl) Model(name string) spec.Model {
 	return &modelImpl{client: c, name: name}
-}
-
-// dashscopeChunk 定义了流式响应的数据结构
-type dashscopeChunk struct {
-	Choices []struct {
-		Delta struct {
-			Content string `json:"content"`
-			Role    string `json:"role"`
-			// 支持获取思考过程内容（OpenAI 兼容格式下的 reasoning_content）
-			ReasoningContent string `json:"reasoning_content,omitempty"`
-		} `json:"delta"`
-		FinishReason *string `json:"finish_reason"`
-	} `json:"choices"`
-
-	// 适配 Responses API 下的事件类型和字段
-	Type string `json:"type,omitempty"`
-	Item *struct {
-		Type   string `json:"type,omitempty"`
-		Goal   string `json:"goal,omitempty"`
-		Output string `json:"output,omitempty"`
-	} `json:"item,omitempty"`
-	Delta string `json:"delta,omitempty"`
-
-	// Chat Completions API 用法统计
-	Usage *struct {
-		TotalTokens  int `json:"total_tokens"`
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-		XTools       map[string]struct {
-			Count int `json:"count"`
-		} `json:"x_tools,omitempty"`
-	} `json:"usage"`
-
-	// Responses API 完成时的用法统计
-	Response *struct {
-		Usage *struct {
-			TotalTokens  int `json:"total_tokens"`
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-			XTools       map[string]struct {
-				Count int `json:"count"`
-			} `json:"x_tools,omitempty"`
-		} `json:"usage"`
-	} `json:"response,omitempty"`
 }
 
 // Chat 实现了 llm.Model 接口的方法
@@ -261,7 +219,23 @@ func (m *modelImpl) handleText2Image(ctx context.Context, messages []spec.Messag
 
 // handleChat 处理标准聊天请求（流式/非流式）
 func (m *modelImpl) handleChat(ctx context.Context, messages []spec.Message, config *spec.RequestConfig) (*spec.Response, error) {
-	var metadata spec.Response
+	// Only an explicit Responses endpoint uses that wire format. Keep OCR
+	// and image requests on their dedicated paths above.
+	endpoint, err := url.Parse(m.client.config.APIURL)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasSuffix(strings.TrimRight(endpoint.Path, "/"), "/responses") {
+		provider, err := openai.NewClient(spec.WithAPIKey(m.client.config.APIKey), spec.WithAPIURL(m.client.config.APIURL), spec.WithHTTPClient(m.client.config.HTTPClient))
+		if err != nil {
+			return nil, err
+		}
+		if config.Thinking != nil {
+			config.Parameters["enable_thinking"] = *config.Thinking
+			config.Thinking = nil
+		}
+		return provider.Model(m.name).Chat(ctx, messages, func(target *spec.RequestConfig) { *target = *config })
+	}
 	requestBody := make(map[string]any)
 	if config.Parameters != nil {
 		for k, v := range config.Parameters {
@@ -283,137 +257,18 @@ func (m *modelImpl) handleChat(ctx context.Context, messages []spec.Message, con
 	headers.Set("Content-Type", "application/json")
 	headers.Set("Authorization", "Bearer "+m.client.config.APIKey)
 
-	// ==================== 流式处理分支 ====================
-	if config.Streaming {
-		requestBody["stream"] = true
-		requestBody["stream_options"] = map[string]bool{"include_usage": true}
-
-		resp, err := m.client.requester.PostStream(ctx, m.client.config.APIURL, headers, requestBody)
-		if err != nil {
-			return nil, err
+	if config.TopP != nil {
+		requestBody["top_p"] = *config.TopP
+	}
+	if config.MaxTokens != nil {
+		requestBody["max_tokens"] = *config.MaxTokens
+	}
+	if stream, _ := requestBody["stream"].(bool); stream || config.Streaming {
+		if _, set := requestBody["stream_options"]; !set {
+			requestBody["stream_options"] = map[string]bool{"include_usage": true}
 		}
-		defer resp.Body.Close()
-
-		var fullContent strings.Builder
-		role := "assistant"
-
-		scanner := bufio.NewScanner(resp.Body)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if !strings.HasPrefix(line, "data:") {
-				continue
-			}
-
-			dataStr := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			spec.ApplyResponseMetadata(&metadata, []byte(dataStr))
-			if dataStr == "[DONE]" {
-				break
-			}
-
-			var chunk dashscopeChunk
-			if err := json.Unmarshal([]byte(dataStr), &chunk); err != nil {
-				continue
-			}
-
-			// 拦截输出：Responses API 的中间工具抓取过程
-			if chunk.Type == "response.output_item.done" && chunk.Item != nil && chunk.Item.Type == "web_extractor_call" {
-				log.Printf("\n[Web Extractor Action] Goal: %s\nOutput: %s\n", chunk.Item.Goal, chunk.Item.Output)
-			}
-
-			var contentToAppend string
-
-			// 解析 Chat Completions API 格式
-			if len(chunk.Choices) > 0 {
-				delta := chunk.Choices[0].Delta
-				if delta.Role != "" {
-					role = delta.Role
-				}
-				// 对于 qwen3-max，它的思考过程会从这里下发
-				if delta.ReasoningContent != "" {
-					if config.ReasoningCallback != nil {
-						if err := config.ReasoningCallback(ctx, delta.ReasoningContent); err != nil {
-							return nil, err
-						}
-					} else {
-						contentToAppend += delta.ReasoningContent
-					}
-				}
-				if delta.Content != "" {
-					contentToAppend += delta.Content
-				}
-			} else if chunk.Type == "response.reasoning_summary_text.delta" {
-				if config.ReasoningCallback != nil {
-					if err := config.ReasoningCallback(ctx, chunk.Delta); err != nil {
-						return nil, err
-					}
-				} else {
-					contentToAppend = chunk.Delta
-				}
-			} else if chunk.Type == "response.output_text.delta" {
-				// 解析 Responses API 格式
-				contentToAppend = chunk.Delta
-			}
-
-			// 如果存在内容，写入 Builder 并触发 Callback
-			if contentToAppend != "" {
-				fullContent.WriteString(contentToAppend)
-				if config.StreamCallback != nil {
-					if err := config.StreamCallback(ctx, contentToAppend); err != nil {
-						return nil, err
-					}
-				}
-			}
-
-			// 拦截输出：打印工具调用次数
-			if chunk.Type == "response.completed" && chunk.Response != nil && chunk.Response.Usage != nil {
-				if len(chunk.Response.Usage.XTools) > 0 {
-					log.Printf("\n[Usage Stats] Tools: %+v", chunk.Response.Usage.XTools)
-				}
-			} else if chunk.Usage != nil && len(chunk.Usage.XTools) > 0 {
-				log.Printf("\n[Usage Stats] Tools: %+v", chunk.Usage.XTools)
-			}
-		}
-
-		if err := scanner.Err(); err != nil {
-			return nil, fmt.Errorf("dashscope: stream scan error: %w", err)
-		}
-
-		return &spec.Response{
-			ID: metadata.ID, Model: metadata.Model, Protocol: metadata.Protocol, Status: metadata.Status, Usage: metadata.Usage,
-			Message: spec.Message{
-				Role:    spec.Role(role),
-				Content: fullContent.String(),
-			},
-		}, nil
 	}
-
-	// ==================== 非流式处理分支 ====================
-	rawBody, err := m.client.requester.Post(ctx, m.client.config.APIURL, headers, requestBody)
-	if err != nil {
-		return nil, err
-	}
-
-	spec.ApplyResponseMetadata(&metadata, rawBody)
-
-	var apiResp struct {
-		Choices []struct {
-			Message spec.Message `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(rawBody, &apiResp); err != nil {
-		return nil, fmt.Errorf("dashscope: failed to unmarshal response: %w", err)
-	}
-
-	var responseMessage spec.Message
-	if len(apiResp.Choices) > 0 {
-		responseMessage = apiResp.Choices[0].Message
-	}
-
-	return &spec.Response{
-		ID: metadata.ID, Model: metadata.Model, Protocol: metadata.Protocol, Status: metadata.Status, Usage: metadata.Usage,
-		Message:     responseMessage,
-		RawResponse: rawBody,
-	}, nil
+	return turn.Chat(ctx, config, m.client.requester, m.client.config.APIURL, headers, requestBody, nil)
 }
 
 // Get 发起 HTTP GET 请求，返回原始响应体字节
@@ -635,7 +490,10 @@ func (m *modelImpl) handleOCR(ctx context.Context, messages []spec.Message, conf
 				break
 			}
 
-			var chunk dashscopeChunk
+			var chunk struct {
+				Type  string `json:"type"`
+				Delta string `json:"delta"`
+			}
 			if err := json.Unmarshal([]byte(dataStr), &chunk); err != nil {
 				continue
 			}

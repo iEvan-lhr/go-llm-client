@@ -1,10 +1,9 @@
 package openai
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/iEvan-lhr/go-llm-client/internal/requester"
+	"github.com/iEvan-lhr/go-llm-client/internal/turn"
 	"github.com/iEvan-lhr/go-llm-client/spec"
 )
 
@@ -127,48 +127,26 @@ func (m *modelImpl) chatCompletions(ctx context.Context, messages []spec.Message
 		if _, configured := requestBody["stream_options"]; !configured {
 			requestBody["stream_options"] = map[string]bool{"include_usage": true}
 		}
-		return m.streamChatCompletions(ctx, requestBody, config)
 	}
-
-	rawBody, err := m.client.requester.Post(ctx, m.client.config.APIURL, m.headers(), requestBody)
-	if err != nil {
-		return nil, err
+	result, err := turn.Chat(ctx, config, m.client.requester, m.client.config.APIURL, m.headers(), requestBody, nil)
+	if err == nil {
+		result.Citations = chatCitations(result.Message.Annotations)
 	}
-
-	var apiResp spec.ChatCompletionResponse
-	if err := json.Unmarshal(rawBody, &apiResp); err != nil {
-		return nil, fmt.Errorf("openai provider: failed to unmarshal response: %w", err)
-	}
-	var metadata spec.Response
-	spec.ApplyResponseMetadata(&metadata, rawBody)
-	if metadata.Usage != nil {
-		apiResp.Usage = metadata.Usage
-	}
-
-	var responseMessage spec.Message
-	if len(apiResp.Choices) > 0 {
-		responseMessage = apiResp.Choices[0].Message
-		if responseMessage.Content == "" {
-			responseMessage.Content = responseMessage.Refusal
-		}
-	}
-
-	return &spec.Response{
-		Protocol:       spec.ProtocolChatCompletions,
-		ID:             apiResp.ID,
-		Model:          apiResp.Model,
-		Status:         chatFinishReason(apiResp.Choices),
-		Message:        responseMessage,
-		Usage:          apiResp.Usage,
-		ChatCompletion: &apiResp,
-		Citations:      chatCitations(responseMessage.Annotations),
-		RawResponse:    rawBody,
-	}, nil
+	return result, err
 }
 
 func (m *modelImpl) responses(ctx context.Context, messages []spec.Message, config *spec.RequestConfig) (*spec.Response, error) {
+	return turn.Run(ctx, config, spec.ProtocolResponses, func(stream *turn.Stream) (*spec.Response, error) {
+		return m.requestResponses(ctx, messages, config, stream)
+	})
+}
+
+func (m *modelImpl) requestResponses(ctx context.Context, messages []spec.Message, config *spec.RequestConfig, stream *turn.Stream) (*spec.Response, error) {
 	requestBody := cloneParameters(config.Parameters)
 	delete(requestBody, "messages")
+	if err := turn.AdaptTools(requestBody, spec.ProtocolResponses); err != nil {
+		return nil, err
+	}
 	if maxTokens, ok := requestBody["max_tokens"]; ok {
 		if _, exists := requestBody["max_output_tokens"]; !exists {
 			requestBody["max_output_tokens"] = maxTokens
@@ -226,9 +204,13 @@ func (m *modelImpl) responses(ctx context.Context, messages []spec.Message, conf
 	}
 	applyPromptCache(requestBody, config.PromptCache)
 
-	if stream, _ := requestBody["stream"].(bool); config.Streaming || stream {
+	if requested, _ := requestBody["stream"].(bool); config.Streaming || requested {
 		requestBody["stream"] = true
-		return m.streamResponses(ctx, requestBody, config)
+		resp, err := m.client.requester.PostStream(ctx, m.client.config.APIURL, m.headers(), requestBody)
+		if err != nil {
+			return nil, err
+		}
+		return m.consumeResponsesStream(ctx, resp, config, stream)
 	}
 
 	rawBody, err := m.client.requester.Post(ctx, m.client.config.APIURL, m.headers(), requestBody)
@@ -243,151 +225,19 @@ func (m *modelImpl) responses(ctx context.Context, messages []spec.Message, conf
 	return newResponsesResult(parsed, message, rawBody), nil
 }
 
-func (m *modelImpl) streamChatCompletions(ctx context.Context, requestBody map[string]any, config *spec.RequestConfig) (*spec.Response, error) {
-	resp, err := m.client.requester.PostStream(ctx, m.client.config.APIURL, m.headers(), requestBody)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	var completion spec.ChatCompletionResponse
-	var content strings.Builder
-	var refusal strings.Builder
-	var reasoning strings.Builder
-	var annotations []json.RawMessage
-	role := spec.RoleAssistant
-	toolCalls := make(map[int]*spec.ToolCall)
-	toolOrder := make([]int, 0)
-
-	err = scanSSE(resp, func(data string) error {
-		if data == "[DONE]" {
-			return errSSEDone
-		}
-
-		raw := json.RawMessage(append([]byte(nil), data...))
-		if config.EventCallback != nil {
-			if err := config.EventCallback(ctx, spec.StreamEvent{
-				Protocol: spec.ProtocolChatCompletions,
-				Type:     "chat.completion.chunk",
-				Raw:      raw,
-			}); err != nil {
-				return err
-			}
-		}
-
-		var streamError struct {
-			Error *spec.APIError `json:"error"`
-		}
-		if err := json.Unmarshal(raw, &streamError); err == nil && streamError.Error != nil {
-			return fmt.Errorf("openai chat stream error (%s): %s", streamError.Error.Code, streamError.Error.Message)
-		}
-
-		var chunk spec.ChatCompletionResponse
-		if err := json.Unmarshal(raw, &chunk); err != nil {
-			return fmt.Errorf("openai chat: failed to decode stream chunk: %w", err)
-		}
-		var metadata spec.Response
-		spec.ApplyResponseMetadata(&metadata, raw)
-		if metadata.Usage != nil {
-			chunk.Usage = metadata.Usage
-		}
-		mergeChatCompletionMetadata(&completion, &chunk)
-
-		for _, choice := range chunk.Choices {
-			if choice.Index != 0 {
-				continue
-			}
-			delta := choice.Delta
-			if delta.Role != "" {
-				role = delta.Role
-			}
-			if delta.Content != "" {
-				content.WriteString(delta.Content)
-				if config.StreamCallback != nil {
-					if err := config.StreamCallback(ctx, delta.Content); err != nil {
-						return err
-					}
-				}
-			}
-			if delta.Refusal != "" {
-				refusal.WriteString(delta.Refusal)
-				if content.Len() == 0 && config.StreamCallback != nil {
-					if err := config.StreamCallback(ctx, delta.Refusal); err != nil {
-						return err
-					}
-				}
-			}
-			if delta.ReasoningContent != "" {
-				reasoning.WriteString(delta.ReasoningContent)
-				if config.ReasoningCallback != nil {
-					if err := config.ReasoningCallback(ctx, delta.ReasoningContent); err != nil {
-						return err
-					}
-				}
-			}
-			if len(delta.Annotations) > 0 {
-				annotations = append(annotations, delta.Annotations...)
-			}
-			mergeToolCallDeltas(toolCalls, &toolOrder, delta.ToolCalls)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	message := spec.Message{
-		Role:             role,
-		Content:          content.String(),
-		Refusal:          refusal.String(),
-		ReasoningContent: reasoning.String(),
-		ToolCalls:        orderedToolCalls(toolCalls, toolOrder),
-		Annotations:      annotations,
-	}
-	if message.Content == "" {
-		message.Content = message.Refusal
-	}
-	if len(completion.Choices) == 0 {
-		completion.Choices = []spec.ChatChoice{{Index: 0, Message: message}}
-	} else {
-		completion.Choices[0].Message = message
-	}
-	rawBody, _ := json.Marshal(completion)
-
-	return &spec.Response{
-		Protocol:       spec.ProtocolChatCompletions,
-		ID:             completion.ID,
-		Model:          completion.Model,
-		Status:         chatFinishReason(completion.Choices),
-		Message:        message,
-		Usage:          completion.Usage,
-		ChatCompletion: &completion,
-		Citations:      chatCitations(message.Annotations),
-		RawResponse:    rawBody,
-	}, nil
-}
-
-func (m *modelImpl) streamResponses(ctx context.Context, requestBody map[string]any, config *spec.RequestConfig) (*spec.Response, error) {
-	resp, err := m.client.requester.PostStream(ctx, m.client.config.APIURL, m.headers(), requestBody)
-	if err != nil {
-		return nil, err
-	}
-	return m.consumeResponsesStream(ctx, resp, requestBody, config)
-}
-
-func (m *modelImpl) consumeResponsesStream(ctx context.Context, resp *http.Response, requestBody map[string]any, config *spec.RequestConfig) (*spec.Response, error) {
+func (m *modelImpl) consumeResponsesStream(ctx context.Context, resp *http.Response, config *spec.RequestConfig, stream *turn.Stream) (*spec.Response, error) {
 	defer resp.Body.Close()
 
 	var fullContent strings.Builder
 	var refusal strings.Builder
 	var reasoning strings.Builder
-	var terminalResponse json.RawMessage
-	var outputItems []spec.ResponseOutputItem
+	var finalResponse json.RawMessage
+	items := newStreamItems(stream)
 	var streamMetadata spec.ResponsesAPIResponse
 	sawDone := false
 
 	err := scanSSE(resp, func(data string) error {
-		if data == "[DONE]" {
+		if strings.TrimSpace(data) == "[DONE]" {
 			sawDone = true
 			return errSSEDone
 		}
@@ -400,7 +250,12 @@ func (m *modelImpl) consumeResponsesStream(ctx context.Context, resp *http.Respo
 		event.Protocol = spec.ProtocolResponses
 		event.Raw = raw
 		if config.EventCallback != nil {
-			if err := config.EventCallback(ctx, event); err != nil {
+			// Keep observer-owned slices separate from the authoritative
+			// response and tool items consumed below.
+			observed := event
+			observed.Item = bytes.Clone(event.Item)
+			observed.Response = bytes.Clone(event.Response)
+			if err := config.EventCallback(ctx, observed); err != nil {
 				return err
 			}
 		}
@@ -417,13 +272,11 @@ func (m *modelImpl) consumeResponsesStream(ctx context.Context, resp *http.Respo
 				return nil
 			}
 			fullContent.WriteString(event.Delta)
-			if config.StreamCallback != nil {
-				return config.StreamCallback(ctx, event.Delta)
-			}
+			return stream.Text(event.Delta)
 		case "response.refusal.delta":
 			refusal.WriteString(event.Delta)
-			if fullContent.Len() == 0 && config.StreamCallback != nil {
-				return config.StreamCallback(ctx, event.Delta)
+			if fullContent.Len() == 0 {
+				return stream.Text(event.Delta)
 			}
 		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 			reasoning.WriteString(event.Delta)
@@ -432,25 +285,20 @@ func (m *modelImpl) consumeResponsesStream(ctx context.Context, resp *http.Respo
 			}
 		case "response.output_audio_transcript.delta":
 			fullContent.WriteString(event.Delta)
-			if config.StreamCallback != nil {
-				return config.StreamCallback(ctx, event.Delta)
-			}
-		case "response.output_item.done":
-			if len(event.Item) > 0 {
-				var item spec.ResponseOutputItem
-				if err := json.Unmarshal(event.Item, &item); err != nil {
-					return fmt.Errorf("openai responses: decode output item: %w", err)
-				}
-				outputItems = append(outputItems, item)
-			}
+			return stream.Text(event.Delta)
+		case "response.output_item.added", "response.output_item.done", "response.function_call_arguments.delta", "response.function_call_arguments.done":
+			return items.consume(event)
 		case "response.completed", "response.incomplete":
 			if len(event.Response) == 0 || string(event.Response) == "null" {
 				return fmt.Errorf("openai responses: terminal event has no response")
 			}
-			terminalResponse = append(terminalResponse[:0], event.Response...)
+			terminalResponse, err := items.terminal(event)
+			if err != nil {
+				return err
+			}
+			finalResponse = terminalResponse
 			return errSSEDone
 		case "response.failed":
-			terminalResponse = append(terminalResponse[:0], event.Response...)
 			return responsesStreamFailure(event.Type, event.Response)
 		case "error":
 			if event.Error != nil && event.Message == "" {
@@ -471,8 +319,8 @@ func (m *modelImpl) consumeResponsesStream(ctx context.Context, resp *http.Respo
 		return nil, err
 	}
 
-	if len(terminalResponse) > 0 {
-		parsed, message, parseErr := parseResponses(terminalResponse)
+	if len(finalResponse) > 0 {
+		parsed, message, parseErr := parseResponses(finalResponse)
 		if parseErr != nil {
 			return nil, parseErr
 		}
@@ -488,7 +336,7 @@ func (m *modelImpl) consumeResponsesStream(ctx context.Context, resp *http.Respo
 		if message.ReasoningContent == "" && reasoning.Len() > 0 {
 			message.ReasoningContent = reasoning.String()
 		}
-		return newResponsesResult(parsed, message, terminalResponse), nil
+		return newResponsesResult(parsed, message, finalResponse), nil
 	}
 	if !sawDone {
 		return nil, fmt.Errorf("openai responses: stream ended before a terminal event: %w", io.ErrUnexpectedEOF)
@@ -498,7 +346,7 @@ func (m *modelImpl) consumeResponsesStream(ctx context.Context, resp *http.Respo
 	if parsed.Model == "" {
 		parsed.Model = m.name
 	}
-	parsed.Status, parsed.Output, parsed.OutputText = "completed", outputItems, fullContent.String()
+	parsed.Status, parsed.Output, parsed.OutputText = "completed", items.ordered(), fullContent.String()
 	rawBody, err := json.Marshal(parsed)
 	if err != nil {
 		return nil, err
@@ -690,7 +538,9 @@ func normalizeJSONArray(value any, field string) ([]any, error) {
 		return nil, fmt.Errorf("openai provider: encode %s: %w", field, err)
 	}
 	var result []any
-	if err := json.Unmarshal(encoded, &result); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	if err := decoder.Decode(&result); err != nil {
 		return nil, fmt.Errorf("openai provider: %s must be an array: %w", field, err)
 	}
 	return result, nil
@@ -757,72 +607,6 @@ func isResponsesURL(apiURL string) bool {
 	return strings.HasSuffix(strings.TrimRight(parsed.Path, "/"), "/responses")
 }
 
-func chatFinishReason(choices []spec.ChatChoice) string {
-	if len(choices) == 0 || choices[0].FinishReason == nil {
-		return ""
-	}
-	return *choices[0].FinishReason
-}
-
-func mergeChatCompletionMetadata(target, chunk *spec.ChatCompletionResponse) {
-	if target.ID == "" {
-		target.ID = chunk.ID
-		target.Object = chunk.Object
-		target.Created = chunk.Created
-		target.Model = chunk.Model
-		target.ServiceTier = chunk.ServiceTier
-		target.SystemFingerprint = chunk.SystemFingerprint
-	}
-	if chunk.Usage != nil {
-		target.Usage = chunk.Usage
-	}
-	for _, choice := range chunk.Choices {
-		if choice.FinishReason == nil {
-			continue
-		}
-		for len(target.Choices) <= choice.Index {
-			target.Choices = append(target.Choices, spec.ChatChoice{Index: len(target.Choices)})
-		}
-		target.Choices[choice.Index].FinishReason = choice.FinishReason
-	}
-}
-
-func mergeToolCallDeltas(calls map[int]*spec.ToolCall, order *[]int, deltas []spec.ToolCall) {
-	for position, delta := range deltas {
-		index := position
-		if delta.Index != nil {
-			index = *delta.Index
-		}
-		call, exists := calls[index]
-		if !exists {
-			call = &spec.ToolCall{}
-			calls[index] = call
-			*order = append(*order, index)
-		}
-		if delta.ID != "" {
-			call.ID = delta.ID
-		}
-		if delta.Type != "" {
-			call.Type = delta.Type
-		}
-		if delta.Function.Name != "" {
-			call.Function.Name += delta.Function.Name
-		}
-		call.Function.Arguments += delta.Function.Arguments
-	}
-}
-
-func orderedToolCalls(calls map[int]*spec.ToolCall, order []int) []spec.ToolCall {
-	result := make([]spec.ToolCall, 0, len(order))
-	for _, index := range order {
-		call := *calls[index]
-		indexCopy := index
-		call.Index = &indexCopy
-		result = append(result, call)
-	}
-	return result
-}
-
 func chatMessages(messages []spec.Message) []any {
 	result := make([]any, 0, len(messages))
 	for _, message := range messages {
@@ -875,7 +659,10 @@ func chatMessages(messages []spec.Message) []any {
 			wire["tool_call_id"] = message.ToolCallID
 		}
 		if len(message.ToolCalls) > 0 {
-			wire["tool_calls"] = message.ToolCalls
+			wire["tool_calls"] = message.ReplayToolCalls()
+		}
+		if message.ReasoningContent != "" {
+			wire["reasoning_content"] = message.ReasoningContent
 		}
 		result = append(result, wire)
 	}
@@ -1149,47 +936,10 @@ func parseURLCitation(raw json.RawMessage) (spec.URLCitation, bool) {
 	}, true
 }
 
-var errSSEDone = errors.New("openai: SSE completed")
+var errSSEDone = turn.ErrDone
 
 func scanSSE(resp *http.Response, handleData func(string) error) error {
-	scanner := bufio.NewScanner(resp.Body)
-	// Image/audio/tool events can contain large base64 payloads. Keep the
-	// initial allocation small while allowing a complete multimodal event.
-	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
-
-	var dataLines []string
-	dispatch := func() error {
-		if len(dataLines) == 0 {
-			return nil
-		}
-		data := strings.Join(dataLines, "\n")
-		dataLines = dataLines[:0]
-		return handleData(data)
-	}
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			if err := dispatch(); err != nil {
-				if err == errSSEDone {
-					return nil
-				}
-				return err
-			}
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("openai: SSE read failed: %w", err)
-	}
-	err := dispatch()
-	if err == errSSEDone {
-		return nil
-	}
-	return err
+	return turn.ScanSSE(resp, handleData)
 }
 
 func responsesStreamFailure(eventType string, rawResponse json.RawMessage) error {

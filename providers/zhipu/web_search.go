@@ -1,6 +1,7 @@
 package zhipu
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -195,7 +196,9 @@ func normalizeTools(value any) ([]any, error) {
 		return nil, fmt.Errorf("zhipu provider: encode tools: %w", err)
 	}
 	var tools []any
-	if err := json.Unmarshal(encoded, &tools); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	if err := decoder.Decode(&tools); err != nil {
 		return nil, fmt.Errorf("zhipu provider: tools must be an array: %w", err)
 	}
 	return tools, nil

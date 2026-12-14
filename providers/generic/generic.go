@@ -2,13 +2,13 @@ package generic
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"github.com/iEvan-lhr/go-llm-client/spec"
 	"net/http"
-	"regexp"
+	"strings"
 
-	"github.com/iEvan-lhr/go-llm-client/internal/requester" // 请确保这是您正确的仓库路径
+	"github.com/iEvan-lhr/go-llm-client/internal/requester"
+	"github.com/iEvan-lhr/go-llm-client/internal/turn"
+	"github.com/iEvan-lhr/go-llm-client/spec"
 )
 
 // clientImpl 实现了 llm.Client
@@ -22,9 +22,6 @@ type modelImpl struct {
 	client *clientImpl
 	name   string
 }
-
-// thinkTagRegex 用于匹配并移除私有化Qwen模型返回内容中的<think>...</think>标签
-var thinkTagRegex = regexp.MustCompile(`(?s)<think>.*?</think>\n\n`)
 
 // NewClient 是创建通用（私有化）客户端的入口函数。
 func NewClient(opts ...spec.ClientOption) (spec.Client, error) {
@@ -57,7 +54,6 @@ func (c *clientImpl) Model(name string) spec.Model {
 
 // Chat 实现了 llm.Model 接口的方法
 func (m *modelImpl) Chat(ctx context.Context, messages []spec.Message, opts ...spec.Option) (*spec.Response, error) {
-	var metadata spec.Response
 	config := spec.NewRequestConfig()
 	for _, opt := range opts {
 		opt(config)
@@ -105,36 +101,59 @@ func (m *modelImpl) Chat(ctx context.Context, messages []spec.Message, opts ...s
 	// 这里的APIKey就是完整的 "Bearer aieif=..." 字符串
 	headers.Set("Authorization", "Bearer "+m.client.config.APIKey)
 
-	// 调用通用 Requester
-	rawBody, err := m.client.requester.Post(ctx, m.client.config.APIURL, headers, requestBody)
-	if err != nil {
-		return nil, err
+	if config.MaxTokens != nil {
+		requestBody["max_tokens"] = *config.MaxTokens
 	}
+	filter := &thinkFilter{}
+	return turn.Chat(ctx, config, m.client.requester, m.client.config.APIURL, headers, requestBody, &turn.ChatHooks{FilterText: filter.text})
+}
 
-	// 解析响应
-	spec.ApplyResponseMetadata(&metadata, rawBody)
+// Some local Qwen endpoints embed private reasoning in the content stream.
+// Hold only a possible tag prefix between chunks, never the thinking body.
+type thinkFilter struct {
+	pending      string
+	hidden       bool
+	trimNewlines int
+}
 
-	var apiResp struct {
-		Choices []struct {
-			Message spec.Message `json:"message"`
-		} `json:"choices"`
+func (f *thinkFilter) text(chunk string, final bool) string {
+	text := f.pending + chunk
+	f.pending = ""
+	var visible strings.Builder
+	for text != "" {
+		if f.trimNewlines > 0 {
+			if text[0] == '\n' {
+				f.trimNewlines--
+				text = text[1:]
+				continue
+			}
+			f.trimNewlines = 0
+		}
+		tag := "<think>"
+		if f.hidden {
+			tag = "</think>"
+		}
+		before, after, found := strings.Cut(text, tag)
+		if !found && !final {
+			for n := min(len(before), len(tag)-1); n > 0; n-- {
+				if strings.HasSuffix(before, tag[:n]) {
+					f.pending = tag[:n]
+					before = before[:len(before)-n]
+					break
+				}
+			}
+		}
+		if !f.hidden {
+			visible.WriteString(before)
+		}
+		if !found {
+			break
+		}
+		if f.hidden {
+			f.trimNewlines = 2
+		}
+		f.hidden = !f.hidden
+		text = after
 	}
-	if err := json.Unmarshal(rawBody, &apiResp); err != nil {
-		return nil, fmt.Errorf("generic provider: failed to unmarshal response: %w", err)
-	}
-
-	if len(apiResp.Choices) == 0 {
-		return nil, fmt.Errorf("generic provider: invalid response, no choices found")
-	}
-
-	responseMessage := apiResp.Choices[0].Message
-
-	// 【核心适配】清理<think>...</think>标签
-	responseMessage.Content = thinkTagRegex.ReplaceAllString(responseMessage.Content, "")
-
-	return &spec.Response{
-		ID: metadata.ID, Model: metadata.Model, Protocol: metadata.Protocol, Status: metadata.Status, Usage: metadata.Usage,
-		Message:     responseMessage,
-		RawResponse: rawBody,
-	}, nil
+	return visible.String()
 }

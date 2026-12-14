@@ -1,13 +1,13 @@
 package opencodego
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/iEvan-lhr/go-llm-client/internal/turn"
 	"github.com/iEvan-lhr/go-llm-client/spec"
 )
 
@@ -38,28 +38,30 @@ type wireMessage struct {
 }
 
 func (m *modelImpl) messages(ctx context.Context, endpoint, name string, messages []spec.Message, config *spec.RequestConfig) (*spec.Response, error) {
-	body, err := messagesRequest(name, messages, config)
-	if err != nil {
-		return nil, err
-	}
-	headers := http.Header{}
-	headers.Set("Content-Type", "application/json")
-	headers.Set("Authorization", "Bearer "+m.client.config.APIKey)
-	headers.Set("x-api-key", m.client.config.APIKey)
-	headers.Set("anthropic-version", "2023-06-01")
-	if config.Streaming {
-		response, err := m.client.requester.PostStream(ctx, endpoint, headers, body)
+	return turn.Run(ctx, config, spec.ProtocolAnthropicMessages, func(stream *turn.Stream) (*spec.Response, error) {
+		body, err := messagesRequest(name, messages, config)
 		if err != nil {
 			return nil, err
 		}
-		defer response.Body.Close()
-		return consumeMessagesStream(ctx, response, config)
-	}
-	raw, err := m.client.requester.Post(ctx, endpoint, headers, body)
-	if err != nil {
-		return nil, err
-	}
-	return parseMessage(raw)
+		headers := http.Header{}
+		headers.Set("Content-Type", "application/json")
+		headers.Set("Authorization", "Bearer "+m.client.config.APIKey)
+		headers.Set("x-api-key", m.client.config.APIKey)
+		headers.Set("anthropic-version", "2023-06-01")
+		if config.Streaming {
+			response, err := m.client.requester.PostStream(ctx, endpoint, headers, body)
+			if err != nil {
+				return nil, err
+			}
+			defer response.Body.Close()
+			return consumeMessagesStream(ctx, response, config, stream)
+		}
+		raw, err := m.client.requester.Post(ctx, endpoint, headers, body)
+		if err != nil {
+			return nil, err
+		}
+		return parseMessage(raw)
+	})
 }
 
 func messagesRequest(name string, messages []spec.Message, config *spec.RequestConfig) (map[string]any, error) {
@@ -143,51 +145,8 @@ func messagesRequest(name string, messages []spec.Message, config *spec.RequestC
 		output["effort"] = config.ReasoningEffort
 		body["output_config"] = output
 	}
-	if tools, ok := body["tools"]; ok {
-		data, err := json.Marshal(tools)
-		if err != nil {
-			return nil, err
-		}
-		var converted []map[string]any
-		decoder := json.NewDecoder(bytes.NewReader(data))
-		decoder.UseNumber()
-		if err := decoder.Decode(&converted); err != nil {
-			return nil, fmt.Errorf("opencode-go Messages: invalid tools: %w", err)
-		}
-		for i, tool := range converted {
-			if tool["type"] != "function" {
-				continue // Native Anthropic tools pass through unchanged.
-			}
-			function, ok := tool["function"].(map[string]any)
-			if !ok {
-				return nil, fmt.Errorf("opencode-go Messages: function tool requires a function object")
-			}
-			converted[i] = map[string]any{"name": function["name"], "input_schema": function["parameters"]}
-			if converted[i]["input_schema"] == nil {
-				converted[i]["input_schema"] = map[string]any{"type": "object", "properties": map[string]any{}}
-			}
-			if description, ok := function["description"]; ok {
-				converted[i]["description"] = description
-			}
-		}
-		body["tools"] = converted
-	}
-	if choice, ok := body["tool_choice"]; ok {
-		switch value := choice.(type) {
-		case string:
-			if value == "required" {
-				value = "any"
-			}
-			body["tool_choice"] = map[string]any{"type": value}
-		case map[string]any:
-			if value["type"] == "function" {
-				function, ok := value["function"].(map[string]any)
-				if !ok {
-					return nil, fmt.Errorf("opencode-go Messages: invalid function tool_choice")
-				}
-				body["tool_choice"] = map[string]any{"type": "tool", "name": function["name"]}
-			}
-		}
+	if err := turn.AdaptTools(body, spec.ProtocolAnthropicMessages); err != nil {
+		return nil, err
 	}
 	return body, nil
 }

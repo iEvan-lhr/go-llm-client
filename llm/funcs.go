@@ -55,6 +55,9 @@ func ChatMessages(ctx context.Context, messages []spec.Message, cfg Config) (*sp
 	if cfg.EventCallback != nil {
 		opts = append(opts, spec.WithEventCallback(cfg.EventCallback))
 	}
+	if cfg.TurnCallback != nil {
+		opts = append(opts, spec.WithTurnCallback(cfg.TurnCallback))
+	}
 
 	model := client.Model(cfg.Model)
 	return model.Chat(ctx, messages, opts...)

@@ -2,14 +2,12 @@
 package zhipu
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/iEvan-lhr/go-llm-client/internal/requester"
+	"github.com/iEvan-lhr/go-llm-client/internal/turn"
 	"github.com/iEvan-lhr/go-llm-client/spec"
 )
 
@@ -99,159 +97,17 @@ func (m *modelImpl) Chat(ctx context.Context, messages []spec.Message, opts ...s
 		}
 	}
 
-	if config.Streaming {
-		requestBody["stream"] = true
-		return m.stream(ctx, requestBody, config)
-	}
-
-	rawBody, err := m.client.requester.Post(ctx, m.client.config.APIURL, m.headers(), requestBody)
-	if err != nil {
-		return nil, err
-	}
-
-	var envelope struct {
-		Error *spec.APIError `json:"error"`
-	}
-	if err := json.Unmarshal(rawBody, &envelope); err == nil && envelope.Error != nil {
-		return nil, apiError(envelope.Error)
-	}
-
-	var completion spec.ChatCompletionResponse
-	if err := json.Unmarshal(rawBody, &completion); err != nil {
-		return nil, fmt.Errorf("zhipu provider: failed to unmarshal response: %w", err)
-	}
-	if len(completion.Choices) == 0 {
-		return nil, fmt.Errorf("zhipu provider: invalid response, no choices found")
-	}
-	if completion.ID == "" {
-		var metadata struct {
-			RequestID string `json:"request_id"`
-		}
-		if err := json.Unmarshal(rawBody, &metadata); err == nil {
-			completion.ID = metadata.RequestID
-		}
-	}
-
-	message := completion.Choices[0].Message
-	if message.Content == "" {
-		message.Content = message.PlainText()
-	}
-	completion.Choices[0].Message = message
-	if completion.Model == "" {
-		completion.Model = m.name
-	}
-	return newResult(&completion, message, rawBody), nil
-}
-
-func (m *modelImpl) stream(ctx context.Context, requestBody map[string]any, config *spec.RequestConfig) (*spec.Response, error) {
-	response, err := m.client.requester.PostStream(ctx, m.client.config.APIURL, m.headers(), requestBody)
-	if err != nil {
-		return nil, err
-	}
-	defer response.Body.Close()
-
-	var completion spec.ChatCompletionResponse
-	var content strings.Builder
-	var reasoning strings.Builder
-	var webSearchCalls []spec.WebSearchCall
+	var calls []spec.WebSearchCall
 	var citations []spec.URLCitation
-	role := spec.RoleAssistant
-	toolCalls := make(map[int]*spec.ToolCall)
-	toolOrder := make([]int, 0)
-
-	err = scanSSE(response, func(data string) error {
-		if data == "[DONE]" {
-			return nil
+	result, err := turn.Chat(ctx, config, m.client.requester, m.client.config.APIURL, m.headers(), requestBody, &turn.ChatHooks{Observe: func(raw []byte) {
+		if found, sources := zhipuSearchMetadata(raw); len(found) != 0 {
+			calls, citations = found, sources
 		}
-
-		raw := json.RawMessage(append([]byte(nil), data...))
-		eventType := "chat.completion.chunk"
-		var eventEnvelope struct {
-			Type string `json:"type"`
-		}
-		if err := json.Unmarshal(raw, &eventEnvelope); err == nil && eventEnvelope.Type != "" {
-			eventType = eventEnvelope.Type
-		}
-		if config.EventCallback != nil {
-			if err := config.EventCallback(ctx, spec.StreamEvent{
-				Protocol: spec.ProtocolChatCompletions,
-				Type:     eventType,
-				Raw:      raw,
-			}); err != nil {
-				return err
-			}
-		}
-
-		var envelope struct {
-			Error *spec.APIError `json:"error"`
-		}
-		if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Error != nil {
-			return apiError(envelope.Error)
-		}
-
-		var chunk spec.ChatCompletionResponse
-		if err := json.Unmarshal(raw, &chunk); err != nil {
-			return fmt.Errorf("zhipu provider: failed to decode stream chunk: %w", err)
-		}
-		mergeCompletionMetadata(&completion, &chunk)
-		if calls, chunkCitations := zhipuSearchMetadata(raw); len(calls) > 0 {
-			webSearchCalls = calls
-			citations = chunkCitations
-		}
-
-		for _, choice := range chunk.Choices {
-			if choice.Index != 0 {
-				continue
-			}
-			delta := choice.Delta
-			if delta.Role != "" {
-				role = delta.Role
-			}
-			if delta.ReasoningContent != "" {
-				reasoning.WriteString(delta.ReasoningContent)
-				if config.ReasoningCallback != nil {
-					if err := config.ReasoningCallback(ctx, delta.ReasoningContent); err != nil {
-						return err
-					}
-				}
-			}
-			text := delta.PlainText()
-			if text != "" {
-				content.WriteString(text)
-				if config.StreamCallback != nil {
-					if err := config.StreamCallback(ctx, text); err != nil {
-						return err
-					}
-				}
-			}
-			mergeToolCallDeltas(toolCalls, &toolOrder, delta.ToolCalls)
-		}
-		return nil
-	})
+	}})
 	if err != nil {
 		return nil, err
 	}
-
-	message := spec.Message{
-		Role:             role,
-		Content:          content.String(),
-		ReasoningContent: reasoning.String(),
-		ToolCalls:        orderedToolCalls(toolCalls, toolOrder),
-	}
-	if len(completion.Choices) == 0 {
-		completion.Choices = []spec.ChatChoice{{Index: 0, Message: message}}
-	} else {
-		completion.Choices[0].Message = message
-	}
-	if completion.Model == "" {
-		completion.Model = m.name
-	}
-	rawBody, _ := json.Marshal(completion)
-	result := newResult(&completion, message, rawBody)
-	if len(webSearchCalls) > 0 {
-		result.WebSearchCalls = webSearchCalls
-		result.Citations = citations
-	}
+	result.WebSearchCalls, result.Citations = calls, citations
 	return result, nil
 }
 
@@ -331,7 +187,7 @@ func zhipuMessages(messages []spec.Message) ([]any, error) {
 			wire["tool_call_id"] = message.ToolCallID
 		}
 		if len(message.ToolCalls) > 0 {
-			wire["tool_calls"] = message.ToolCalls
+			wire["tool_calls"] = message.ReplayToolCalls()
 		}
 		if message.ReasoningContent != "" {
 			wire["reasoning_content"] = message.ReasoningContent
@@ -339,115 +195,6 @@ func zhipuMessages(messages []spec.Message) ([]any, error) {
 		result = append(result, wire)
 	}
 	return result, nil
-}
-
-func newResult(completion *spec.ChatCompletionResponse, message spec.Message, rawBody []byte) *spec.Response {
-	webSearchCalls, citations := zhipuSearchMetadata(rawBody)
-	return &spec.Response{
-		Protocol:       spec.ProtocolChatCompletions,
-		ID:             completion.ID,
-		Model:          completion.Model,
-		Status:         finishReason(completion.Choices),
-		Message:        message,
-		Usage:          completion.Usage,
-		ChatCompletion: completion,
-		WebSearchCalls: webSearchCalls,
-		Citations:      citations,
-		RawResponse:    append([]byte(nil), rawBody...),
-	}
-}
-
-func finishReason(choices []spec.ChatChoice) string {
-	if len(choices) == 0 || choices[0].FinishReason == nil {
-		return ""
-	}
-	return *choices[0].FinishReason
-}
-
-func mergeCompletionMetadata(target, chunk *spec.ChatCompletionResponse) {
-	if target.ID == "" {
-		target.ID = chunk.ID
-		target.Object = chunk.Object
-		target.Created = chunk.Created
-		target.Model = chunk.Model
-	}
-	if chunk.Usage != nil {
-		target.Usage = chunk.Usage
-	}
-	for _, choice := range chunk.Choices {
-		for len(target.Choices) <= choice.Index {
-			target.Choices = append(target.Choices, spec.ChatChoice{Index: len(target.Choices)})
-		}
-		if choice.FinishReason != nil {
-			target.Choices[choice.Index].FinishReason = choice.FinishReason
-		}
-	}
-}
-
-func mergeToolCallDeltas(calls map[int]*spec.ToolCall, order *[]int, deltas []spec.ToolCall) {
-	for position, delta := range deltas {
-		index := position
-		if delta.Index != nil {
-			index = *delta.Index
-		}
-		call, exists := calls[index]
-		if !exists {
-			call = &spec.ToolCall{}
-			calls[index] = call
-			*order = append(*order, index)
-		}
-		if delta.ID != "" {
-			call.ID = delta.ID
-		}
-		if delta.Type != "" {
-			call.Type = delta.Type
-		}
-		call.Function.Name += delta.Function.Name
-		call.Function.Arguments += delta.Function.Arguments
-	}
-}
-
-func orderedToolCalls(calls map[int]*spec.ToolCall, order []int) []spec.ToolCall {
-	result := make([]spec.ToolCall, 0, len(order))
-	for _, index := range order {
-		call := *calls[index]
-		indexCopy := index
-		call.Index = &indexCopy
-		result = append(result, call)
-	}
-	return result
-}
-
-func scanSSE(response *http.Response, handleData func(string) error) error {
-	scanner := bufio.NewScanner(response.Body)
-	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
-
-	var dataLines []string
-	dispatch := func() error {
-		if len(dataLines) == 0 {
-			return nil
-		}
-		data := strings.Join(dataLines, "\n")
-		dataLines = dataLines[:0]
-		return handleData(data)
-	}
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			if err := dispatch(); err != nil {
-				return err
-			}
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("zhipu provider: stream read failed: %w", err)
-	}
-	return dispatch()
 }
 
 func apiError(apiErr *spec.APIError) error {

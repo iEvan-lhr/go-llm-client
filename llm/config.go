@@ -59,6 +59,8 @@ type Config struct {
 	ReasoningCallback spec.StreamCallback
 	// EventCallback receives every raw Responses event or Chat stream chunk.
 	EventCallback spec.EventCallback
+	// TurnCallback receives normalized text, tool and terminal events.
+	TurnCallback spec.TurnCallback
 	// 图片相关操作
 	Text2Image bool
 	ImageEdit  bool

@@ -23,6 +23,61 @@ go get github.com/iEvan-lhr/go-llm-client
 
 ## 🚀 快速开始 (Recommended)
 
+### 原生工具调用与多轮消息
+
+使用 `SendIndependentMessages` 显式传入历史消息。每次调用只请求一轮模型。应用负责按权限提供工具、确认写操作、调度异步任务和决定何时继续对话。SDK 不注入路由提示词，也不执行模型请求的函数。
+
+```go
+// c 是已创建的 *client.Client。调用方提供获准执行的 execute 函数。
+func nextTurn(ctx context.Context, c *client.Client, history []spec.Message,
+    execute func(context.Context, spec.ToolCall) (string, error),
+) ([]spec.Message, error) {
+    schema := map[string]any{
+        "type": "object", "additionalProperties": false,
+        "properties": map[string]any{"file_id": map[string]any{"type": "string"}},
+        "required": []string{"file_id"},
+    }
+    reply, err := c.SendIndependentMessages(ctx, history,
+        spec.WithTools(spec.NewFunctionTool("read_table", "读取有权访问的表格", schema, true)),
+        spec.WithToolChoice(spec.AutoToolChoice()),
+        spec.WithParallelToolCalls(true),
+        spec.WithTurnCallback(func(ctx context.Context, e spec.TurnEvent) error {
+            if e.Type == spec.TurnTextDelta { fmt.Print(e.Delta) }
+            return ctx.Err()
+        }),
+    )
+    if err != nil { return nil, err }
+    if reply.FinishReason() == spec.FinishStop {
+        return append(history, reply.Message.Clone()), nil
+    }
+    if reply.FinishReason() != spec.FinishToolCalls {
+        return nil, fmt.Errorf("model turn ended with %q", reply.Status)
+    }
+    var results []spec.Message
+    for _, call := range reply.Message.ToolCalls {
+        // 在 execute 内校验函数名、参数、权限和幂等键。
+        output, err := execute(ctx, call)
+        if err != nil { return nil, err }
+        results = append(results, spec.NewToolMessage(call.ID, output))
+    }
+    return reply.AppendToolResults(history, results...)
+}
+```
+
+`WithTools` 复用 `NewFunctionTool`，按端点转换为 Chat Completions、Responses 或 Anthropic Messages 的函数定义。`WithToolChoice` 也可使用 `NamedFunctionToolChoice`、`RequiredToolChoice` 和 `NoneToolChoice`。`WithParallelToolCalls` 控制支持该选项的模型能否在一轮中给出多个调用，具体执行顺序由应用决定。兼容接口和模型可能只支持部分选项。
+
+| 事件 | 使用方式 |
+| --- | --- |
+| `TurnTextDelta` | 展示公开正文。原始事件与推理内容继续使用各自的回调。 |
+| `TurnToolCallStarted`、`TurnToolArgumentsDelta` | 用 `Index` 区分交错分片。`CallID` 和 `Name` 可能稍后才完整。 |
+| `TurnToolCallCompleted` | `Call` 为完整调用。整个请求成功返回后，再按 `reply.Message.ToolCalls` 执行。 |
+| `TurnUsage` | 本轮用量快照。`TurnCompleted` 和返回对象中的同一份用量仅结算一次。 |
+| `TurnCompleted`、`TurnFailed` | 结束这一轮。`FinishReason` 提供统一原因，`Status` 保留厂商原值。回调返回错误会立即中止请求。 |
+
+`AppendToolResults` 接受任意顺序的结果，按调用 ID 配对并复制历史和原始助手消息。每个调用对应一条结果，异步任务可先返回已持久化的受理回执。后续状态作为新事件处理，避免重复回复旧调用。完整历史回放和 Responses 的 `previous_response_id` 续接应选用其中一种。
+
+跨进程保存历史时，使用 `spec.MarshalHistory` 和 `spec.UnmarshalHistory` 保留 Responses 原生输出和 Messages 签名内容。快照包含私有上下文，应仅存于有访问控制的服务端。普通消息 JSON 仍用于模型请求。`errors.Is(err, spec.ErrInvalidToolCall)` 可识别无效的调用或参数。工具执行前仍需由应用按具体 schema 和用户权限校验。
+
 ### 提示词缓存
 
 需要稳定命中提示词缓存时，在客户端配置中设置固定的缓存键。缓存键应对应同一套模型、系统提示词和工具定义；每次变化的用户问题继续作为最后一条 user 消息传入。
@@ -50,7 +105,7 @@ fmt.Printf("cached=%d input=%d hit-rate=%.1f%%\n",
 
 ### 公共层：固定前缀与配置快照
 
-`spec.NewPromptPrefix` 将固定规则、示例、公共资料和工具定义保存为不可变快照。构造顺序为：系统提示词 → 示例 → 公共资料 → 历史 → 本轮输入。消息角色、文本和数组顺序均原样保留；工具采用目标接口要求的 schema，不自动排序或转换厂商协议。
+`spec.NewPromptPrefix` 将固定规则、示例、公共资料和工具定义保存为不可变快照。构造顺序为：系统提示词 → 示例 → 公共资料 → 历史 → 本轮输入。消息角色、文本和数组顺序均原样保留；前缀快照保留工具顺序和定义，发送时由协议适配层转换函数工具。
 
 ```go
 prefix, err := spec.NewPromptPrefix(spec.PromptPrefixConfig{

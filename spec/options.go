@@ -155,6 +155,8 @@ type RequestConfig struct {
 	PreviousResponseID string
 	WebSearch          *WebSearchConfig
 	EventCallback      EventCallback
+	// TurnCallback receives normalized text, tool and terminal events.
+	TurnCallback TurnCallback
 
 	text2Image bool
 	imageEdit  bool

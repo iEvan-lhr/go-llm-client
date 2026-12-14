@@ -1,21 +1,23 @@
 package opencodego
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
+	"github.com/iEvan-lhr/go-llm-client/internal/turn"
 	"github.com/iEvan-lhr/go-llm-client/spec"
 )
 
-func consumeMessagesStream(ctx context.Context, response *http.Response, config *spec.RequestConfig) (*spec.Response, error) {
+func consumeMessagesStream(ctx context.Context, response *http.Response, config *spec.RequestConfig, stream *turn.Stream) (*spec.Response, error) {
 	envelope := messageEnvelope{Type: "message", Role: spec.RoleAssistant}
 	blocks := make(map[int]*contentBlock)
 	order := make([]int, 0)
-	arguments := make(map[int]string)
+	arguments := make(map[int]*strings.Builder)
+	closed := make(map[int]bool)
 	usage := make(map[string]json.RawMessage)
 	mergeUsage := func(raw json.RawMessage) error {
 		if len(raw) == 0 || string(raw) == "null" {
@@ -80,8 +82,13 @@ func consumeMessagesStream(ctx context.Context, response *http.Response, config 
 			}
 			blocks[event.Index] = event.ContentBlock
 			order = append(order, event.Index)
-			if event.ContentBlock.Text != "" && config.StreamCallback != nil {
-				if err := config.StreamCallback(ctx, event.ContentBlock.Text); err != nil {
+			if event.ContentBlock.Type == "tool_use" {
+				if err := stream.Tool(event.Index, event.ContentBlock.ID, event.ContentBlock.Name, ""); err != nil {
+					return false, err
+				}
+			}
+			if event.ContentBlock.Type == "text" {
+				if err := stream.Text(event.ContentBlock.Text); err != nil {
 					return false, err
 				}
 			}
@@ -92,16 +99,14 @@ func consumeMessagesStream(ctx context.Context, response *http.Response, config 
 			}
 		case "content_block_delta":
 			block := blocks[event.Index]
-			if block == nil {
+			if block == nil || closed[event.Index] {
 				return false, fmt.Errorf("opencode-go Messages: delta for unknown content block %d", event.Index)
 			}
 			switch event.Delta.Type {
 			case "text_delta":
 				block.Text += event.Delta.Text
-				if config.StreamCallback != nil {
-					if err := config.StreamCallback(ctx, event.Delta.Text); err != nil {
-						return false, err
-					}
+				if err := stream.Text(event.Delta.Text); err != nil {
+					return false, err
 				}
 			case "thinking_delta":
 				block.Thinking += event.Delta.Thinking
@@ -113,8 +118,18 @@ func consumeMessagesStream(ctx context.Context, response *http.Response, config 
 			case "signature_delta":
 				block.Signature += event.Delta.Signature
 			case "input_json_delta":
-				arguments[event.Index] += event.Delta.PartialJSON
+				if arguments[event.Index] == nil {
+					arguments[event.Index] = &strings.Builder{}
+				}
+				arguments[event.Index].WriteString(event.Delta.PartialJSON)
+				if block.Type == "tool_use" {
+					if err := stream.Tool(event.Index, block.ID, block.Name, event.Delta.PartialJSON); err != nil {
+						return false, err
+					}
+				}
 			}
+		case "content_block_stop":
+			closed[event.Index] = true
 		case "message_delta":
 			if event.Delta.StopReason != "" {
 				envelope.StopReason = event.Delta.StopReason
@@ -137,13 +152,18 @@ func consumeMessagesStream(ctx context.Context, response *http.Response, config 
 	if !stopped {
 		return nil, fmt.Errorf("opencode-go Messages: stream ended before message_stop")
 	}
+	slices.Sort(order)
 	content := make([]contentBlock, 0, len(order))
 	for _, index := range order {
 		block := blocks[index]
-		if data, exists := arguments[index]; exists {
+		if block.Type == "tool_use" && !closed[index] {
+			return nil, fmt.Errorf("%w: unclosed tool_use block %d", spec.ErrInvalidToolCall, index)
+		}
+		if fragments := arguments[index]; fragments != nil && fragments.Len() > 0 {
+			data := fragments.String()
 			var object map[string]json.RawMessage
 			if err := json.Unmarshal([]byte(data), &object); err != nil || object == nil {
-				return nil, fmt.Errorf("opencode-go Messages: invalid streamed tool arguments")
+				return nil, fmt.Errorf("%w: invalid streamed tool arguments", spec.ErrInvalidToolCall)
 			}
 			block.Input = json.RawMessage(data)
 		}
@@ -168,34 +188,14 @@ func consumeMessagesStream(ctx context.Context, response *http.Response, config 
 
 // SSE data can span multiple lines; process the final buffered event at EOF.
 func scanMessagesSSE(response *http.Response, consume func([]byte) (bool, error)) error {
-	scanner := bufio.NewScanner(response.Body)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	var lines []string
-	dispatch := func() (bool, error) {
-		if len(lines) == 0 {
-			return false, nil
+	return turn.ScanSSE(response, func(data string) error {
+		done, err := consume([]byte(data))
+		if err != nil {
+			return err
 		}
-		data := strings.Join(lines, "\n")
-		lines = lines[:0]
-		if data == "[DONE]" {
-			return true, nil
+		if done {
+			return turn.ErrDone
 		}
-		return consume([]byte(data))
-	}
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			done, err := dispatch()
-			if err != nil || done {
-				return err
-			}
-		} else if strings.HasPrefix(line, "data:") {
-			lines = append(lines, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("opencode-go Messages: read stream: %w", err)
-	}
-	_, err := dispatch()
-	return err
+		return nil
+	})
 }

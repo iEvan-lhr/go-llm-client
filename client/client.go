@@ -126,6 +126,9 @@ func (c *Client) invoke(ctx context.Context, messages []spec.Message, tempConfig
 	if cfg.EventCallback != nil {
 		opts = append(opts, spec.WithEventCallback(cfg.EventCallback))
 	}
+	if cfg.TurnCallback != nil {
+		opts = append(opts, spec.WithTurnCallback(cfg.TurnCallback))
+	}
 	if len(extraOpts) > 0 {
 		opts = append(opts, extraOpts...)
 	}

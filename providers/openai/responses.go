@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/iEvan-lhr/go-llm-client/internal/turn"
 	"github.com/iEvan-lhr/go-llm-client/spec"
 )
 
@@ -89,11 +90,13 @@ func (c *clientImpl) RetrieveResponse(ctx context.Context, responseID string, op
 	config := applyRequestOptions(opts...)
 	if options.Stream {
 		config.Streaming = true
-		resp, requestErr := c.requester.GetStream(ctx, endpoint, c.headers())
-		if requestErr != nil {
-			return nil, requestErr
-		}
-		return (&modelImpl{client: c}).consumeResponsesStream(ctx, resp, map[string]any{}, config)
+		return turn.Run(ctx, config, spec.ProtocolResponses, func(stream *turn.Stream) (*spec.Response, error) {
+			resp, requestErr := c.requester.GetStream(ctx, endpoint, c.headers())
+			if requestErr != nil {
+				return nil, requestErr
+			}
+			return (&modelImpl{client: c}).consumeResponsesStream(ctx, resp, config, stream)
+		})
 	}
 
 	raw, err := c.requester.Get(ctx, endpoint, c.headers())
